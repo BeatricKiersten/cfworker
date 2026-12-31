@@ -26,7 +26,7 @@ const DNS_SERVER_ADDRESS = "8.8.8.8";
 const DNS_SERVER_PORT = 53;
 const RELAY_SERVER_UDP = {
   host: "ns1.qeiv.tech", // Relay sendiri: https://hub.docker.com/r/kelvinzer0/udp-relay
-  port: 7300,
+  port: 19132,
 };
 const PRX_HEALTH_CHECK_API = "https://id1.foolvpn.web.id/api/v1/check";
 const CONVERTER_URL = "https://api.foolvpn.web.id/convert";
