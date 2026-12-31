@@ -319,6 +319,7 @@ async function websocketHandler(request) {
     value: null,
   };
   let isDNS = false;
+  let trojanUdpSession = null;
 
   // Pool koneksi relay UDP per destination: satu handshake TCP, dipakai
   // berkali-kali untuk semua paket UDP ke tujuan yang sama (bukan connect baru
@@ -329,6 +330,9 @@ async function websocketHandler(request) {
     .pipeTo(
       new WritableStream({
         async write(chunk, controller) {
+          if (trojanUdpSession) {
+            return handleTrojanUdpChunk(trojanUdpSession, chunk);
+          }
           if (isDNS) {
             return handleUDPOutbound(
               DNS_SERVER_ADDRESS,
@@ -381,6 +385,15 @@ async function websocketHandler(request) {
           }
 
           if (protocolHeader.isUDP) {
+            if (protocol === atob(horse)) {
+              trojanUdpSession = {
+                buffer: toUint8Array(protocolHeader.rawClientData),
+                webSocket,
+                log,
+                relayPool: udpRelayPool,
+              };
+              return processTrojanUdpBuffer(trojanUdpSession);
+            }
             if (protocolHeader.portRemote === 53) {
               isDNS = true;
               return handleUDPOutbound(
@@ -564,24 +577,289 @@ async function handleTCPOutBound(
   remoteSocketToWS(tcpSocket, webSocket, responseHeader, retry, log);
 }
 
-async function handleUDPOutbound(targetAddress, targetPort, dataChunk, webSocket, responseHeader, log, relay, relayPool) {
+function toUint8Array(data) {
+  if (data instanceof Uint8Array) {
+    return data;
+  }
+  if (data instanceof ArrayBuffer) {
+    return new Uint8Array(data);
+  }
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  throw new TypeError("Expected binary data");
+}
+
+function concatUint8Arrays(...arrays) {
+  const chunks = arrays.map((array) => toUint8Array(array));
+  const result = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.byteLength, 0));
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return result;
+}
+
+function encodeUdpRelayFrame(host, port, payload, response = false) {
+  const hostBytes = new TextEncoder().encode(host);
+  const payloadBytes = toUint8Array(payload);
+  if (hostBytes.length === 0 || hostBytes.length > 65535) {
+    throw new Error("Invalid UDP relay host length");
+  }
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error("Invalid UDP relay port");
+  }
+  if (payloadBytes.byteLength > 65535) {
+    throw new Error("UDP payload is too large");
+  }
+  const frame = new Uint8Array(12 + hostBytes.byteLength + payloadBytes.byteLength);
+  frame.set(new TextEncoder().encode(response ? "UDR1" : "UDP1"), 0);
+  const view = new DataView(frame.buffer);
+  view.setUint16(4, hostBytes.byteLength);
+  view.setUint16(6, port);
+  view.setUint32(8, payloadBytes.byteLength);
+  frame.set(hostBytes, 12);
+  frame.set(payloadBytes, 12 + hostBytes.byteLength);
+  return frame;
+}
+
+function readUdpRelayFrame(buffer, response = false) {
+  const data = toUint8Array(buffer);
+  if (data.byteLength < 4) {
+    return null;
+  }
+  const expectedMagic = new TextEncoder().encode(response ? "UDR1" : "UDP1");
+  for (let index = 0; index < 4; index++) {
+    if (data[index] !== expectedMagic[index]) {
+      throw new Error("Invalid UDP relay frame magic");
+    }
+  }
+  if (data.byteLength < 12) {
+    return null;
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const hostLength = view.getUint16(4);
+  const port = view.getUint16(6);
+  const payloadLength = view.getUint32(8);
+  if (hostLength === 0 || hostLength > 1024 || payloadLength > 65535) {
+    throw new Error("Invalid UDP relay frame length");
+  }
+  const frameLength = 12 + hostLength + payloadLength;
+  if (data.byteLength < frameLength) {
+    return null;
+  }
+  const host = new TextDecoder().decode(data.subarray(12, 12 + hostLength));
+  return {
+    host,
+    port,
+    payload: data.slice(12 + hostLength, frameLength),
+    rest: data.slice(frameLength),
+  };
+}
+
+function ipv6ToBytes(input) {
+  let value = input.split("%")[0];
+  const lastColon = value.lastIndexOf(":");
+  const possibleIpv4 = value.slice(lastColon + 1);
+  if (possibleIpv4.includes(".")) {
+    const parts = possibleIpv4.split(".");
+    if (parts.length !== 4 || parts.some((part) => !/^\d{1,3}$/.test(part) || Number(part) > 255)) {
+      throw new Error("Invalid IPv6 address");
+    }
+    const high = ((Number(parts[0]) << 8) | Number(parts[1])).toString(16);
+    const low = ((Number(parts[2]) << 8) | Number(parts[3])).toString(16);
+    value = `${value.slice(0, lastColon + 1)}${high}:${low}`;
+  }
+  const halves = value.split("::");
+  if (halves.length > 2) {
+    throw new Error("Invalid IPv6 address");
+  }
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = 8 - left.length - right.length;
+  if (missing < 0 || (halves.length === 1 && missing !== 0)) {
+    throw new Error("Invalid IPv6 address");
+  }
+  const groups = [...left, ...Array(missing).fill("0"), ...right];
+  if (groups.length !== 8) {
+    throw new Error("Invalid IPv6 address");
+  }
+  const bytes = new Uint8Array(16);
+  groups.forEach((group, index) => {
+    if (!/^[0-9a-fA-F]{1,4}$/.test(group)) {
+      throw new Error("Invalid IPv6 address");
+    }
+    const number = Number.parseInt(group, 16);
+    bytes[index * 2] = number >> 8;
+    bytes[index * 2 + 1] = number & 255;
+  });
+  return bytes;
+}
+
+function bytesToIpv6(bytes) {
+  const groups = [];
+  for (let index = 0; index < 8; index++) {
+    groups.push(((bytes[index * 2] << 8) | bytes[index * 2 + 1]).toString(16));
+  }
+  return groups.join(":");
+}
+
+function encodeTrojanAddress(host) {
+  const parts = host.split(".");
+  if (parts.length === 4 && parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255)) {
+    return { type: 1, bytes: new Uint8Array(parts.map(Number)), domain: false };
+  }
+  if (host.includes(":")) {
+    return { type: 4, bytes: ipv6ToBytes(host), domain: false };
+  }
+  const bytes = new TextEncoder().encode(host);
+  if (bytes.byteLength === 0 || bytes.byteLength > 255) {
+    throw new Error("Invalid Trojan domain");
+  }
+  return { type: 3, bytes, domain: true };
+}
+
+function encodeTrojanUdpPacket(host, port, payload) {
+  const address = encodeTrojanAddress(host);
+  const payloadBytes = toUint8Array(payload);
+  if (payloadBytes.byteLength > 65535) {
+    throw new Error("Trojan UDP payload is too large");
+  }
+  const headerLength = 1 + (address.domain ? 1 : 0) + address.bytes.byteLength + 6;
+  const packet = new Uint8Array(headerLength + payloadBytes.byteLength);
+  const view = new DataView(packet.buffer);
+  let offset = 0;
+  packet[offset++] = address.type;
+  if (address.domain) {
+    packet[offset++] = address.bytes.byteLength;
+  }
+  packet.set(address.bytes, offset);
+  offset += address.bytes.byteLength;
+  view.setUint16(offset, port);
+  offset += 2;
+  view.setUint16(offset, payloadBytes.byteLength);
+  offset += 2;
+  packet[offset++] = 0x0d;
+  packet[offset++] = 0x0a;
+  packet.set(payloadBytes, offset);
+  return packet;
+}
+
+function readTrojanUdpPacket(buffer) {
+  const data = toUint8Array(buffer);
+  if (data.byteLength < 1) {
+    return null;
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const addressType = data[0];
+  let offset = 1;
+  let addressRemote;
+  if (addressType === 1) {
+    if (data.byteLength < 11) {
+      return null;
+    }
+    addressRemote = Array.from(data.subarray(1, 5)).join(".");
+    offset = 5;
+  } else if (addressType === 3) {
+    if (data.byteLength < 2) {
+      return null;
+    }
+    const addressLength = data[1];
+    if (data.byteLength < 8 + addressLength) {
+      return null;
+    }
+    addressRemote = new TextDecoder().decode(data.subarray(2, 2 + addressLength));
+    offset = 2 + addressLength;
+  } else if (addressType === 4) {
+    if (data.byteLength < 23) {
+      return null;
+    }
+    addressRemote = bytesToIpv6(data.subarray(1, 17));
+    offset = 17;
+  } else {
+    throw new Error(`Unsupported Trojan address type: ${addressType}`);
+  }
+  if (data.byteLength < offset + 2) {
+    return null;
+  }
+  const portRemote = view.getUint16(offset);
+  offset += 2;
+  if (data.byteLength < offset + 2) {
+    return null;
+  }
+  const payloadLength = view.getUint16(offset);
+  offset += 2;
+  if (data.byteLength < offset + 2) {
+    return null;
+  }
+  if (data[offset] !== 0x0d || data[offset + 1] !== 0x0a) {
+    throw new Error("Invalid Trojan UDP packet delimiter");
+  }
+  offset += 2;
+  const frameLength = offset + payloadLength;
+  if (data.byteLength < frameLength) {
+    return null;
+  }
+  return {
+    addressRemote,
+    portRemote,
+    payload: data.slice(offset, frameLength),
+    rest: data.slice(frameLength),
+  };
+}
+
+async function handleTrojanUdpChunk(session, chunk) {
+  session.buffer = concatUint8Arrays(session.buffer, toUint8Array(chunk));
+  return processTrojanUdpBuffer(session);
+}
+
+async function processTrojanUdpBuffer(session) {
+  while (true) {
+    const packet = readTrojanUdpPacket(session.buffer);
+    if (!packet) {
+      return;
+    }
+    session.buffer = packet.rest;
+    await handleUDPOutbound(
+      packet.addressRemote,
+      packet.portRemote,
+      packet.payload,
+      session.webSocket,
+      null,
+      session.log,
+      RELAY_SERVER_UDP,
+      session.relayPool,
+      "trojan",
+    );
+  }
+}
+
+async function handleUDPOutbound(targetAddress, targetPort, dataChunk, webSocket, responseHeader, log, relay, relayPool, responseType = "raw") {
   try {
-    const poolKey = `${targetAddress}:${targetPort}`;
+    const poolKey = JSON.stringify([responseType, targetAddress, targetPort]);
     let pooled = relayPool.get(poolKey);
 
     if (!pooled) {
-      // Koneksi relay pertama ke tujuan ini: buat socket, siapkan writer,
-      // dan mulai pipe balasan dari relay ke WebSocket sekali saja.
       const tcpSocket = connect({
         hostname: relay.host,
         port: relay.port,
       });
       const writer = tcpSocket.writable.getWriter();
-      pooled = { tcpSocket, writer, protocolHeader: responseHeader };
+      pooled = {
+        tcpSocket,
+        writer,
+        protocolHeader: responseHeader,
+        responseType,
+        buffer: new Uint8Array(0),
+        writeChain: Promise.resolve(),
+      };
       relayPool.set(poolKey, pooled);
 
       tcpSocket.closed
-        .catch(() => {})
+        .catch((error) => {
+          log(`relay socket error for ${targetAddress}`, error);
+        })
         .finally(() => {
           if (relayPool.get(poolKey) === pooled) {
             relayPool.delete(poolKey);
@@ -593,12 +871,25 @@ async function handleUDPOutbound(targetAddress, targetPort, dataChunk, webSocket
         .pipeTo(
           new WritableStream({
             async write(chunk) {
-              if (webSocket.readyState === WS_READY_STATE_OPEN) {
-                if (pooled.protocolHeader) {
-                  webSocket.send(await new Blob([pooled.protocolHeader, chunk]).arrayBuffer());
-                  pooled.protocolHeader = null;
+              pooled.buffer = concatUint8Arrays(pooled.buffer, toUint8Array(chunk));
+              while (true) {
+                const frame = readUdpRelayFrame(pooled.buffer, true);
+                if (!frame) {
+                  break;
+                }
+                pooled.buffer = frame.rest;
+                if (webSocket.readyState !== WS_READY_STATE_OPEN) {
+                  continue;
+                }
+                if (pooled.responseType === "trojan") {
+                  webSocket.send(encodeTrojanUdpPacket(frame.host, frame.port, frame.payload));
                 } else {
-                  webSocket.send(chunk);
+                  let payload = frame.payload;
+                  if (pooled.protocolHeader) {
+                    payload = concatUint8Arrays(pooled.protocolHeader, payload);
+                    pooled.protocolHeader = null;
+                  }
+                  webSocket.send(payload);
                 }
               }
             },
@@ -610,23 +901,20 @@ async function handleUDPOutbound(targetAddress, targetPort, dataChunk, webSocket
             },
           }),
         )
-        .catch((e) => {
-          log(`relay pipe error for ${targetAddress}`, e);
-          relayPool.delete(poolKey);
+        .catch((error) => {
+          log(`relay pipe error for ${targetAddress}`, error);
+          if (relayPool.get(poolKey) === pooled) {
+            relayPool.delete(poolKey);
+          }
         });
     }
 
-    const header = `udp:${targetAddress}:${targetPort}`;
-    const headerBuffer = new TextEncoder().encode(header);
-    const separator = new Uint8Array([0x7c]);
-    const relayMessage = new Uint8Array(headerBuffer.length + separator.length + dataChunk.byteLength);
-    relayMessage.set(headerBuffer, 0);
-    relayMessage.set(separator, headerBuffer.length);
-    relayMessage.set(new Uint8Array(dataChunk), headerBuffer.length + separator.length);
-
-    await pooled.writer.write(relayMessage);
-  } catch (e) {
-    console.error(`Error while handling UDP outbound: ${e.message}`);
+    const relayMessage = encodeUdpRelayFrame(targetAddress, targetPort, dataChunk);
+    const write = pooled.writeChain.then(() => pooled.writer.write(relayMessage));
+    pooled.writeChain = write.catch(() => {});
+    await write;
+  } catch (error) {
+    console.error(`Error while handling UDP outbound: ${error.stack || error}`);
   }
 }
 
